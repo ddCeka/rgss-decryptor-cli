@@ -11,7 +11,7 @@ on:
       - master
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -49,7 +49,7 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          update: true
+          update: false
           install: >-
             mingw-w64-x86_64-gcc
             make
@@ -87,9 +87,9 @@ jobs:
           fi
           make clean
           if [ -n "${{ steps.meta.outputs.version }}" ]; then
-            make VERSION="${{ steps.meta.outputs.version }}" LDFLAGS="-lm -static"
+            make VERSION="${{ steps.meta.outputs.version }}" LDFLAGS="-static"
           else
-            make LDFLAGS="-lm -static"
+            make LDFLAGS="-static"
           fi
           mv "rgssdecrypter${{ matrix.ext }}" "${{ matrix.static_artifact_name }}"
 
@@ -112,28 +112,55 @@ jobs:
               exit 1
             fi
 
-            # Verify tag version matches --version output on tagged releases
             if [ -n "${{ steps.meta.outputs.version }}" ]; then
               "./$bin" --version | grep -q "v${{ steps.meta.outputs.version }}"
             fi
 
-            rm -rf test_in test_out test_game.rgss3a
-            mkdir -p test_in/Data
-            printf "hello rgss3 roundtrip test" > test_in/Data/Test.txt
+            rm -rf test_in test_out_v3 test_out_v1 test_game.rgss3a test_game.rgssad
+            mkdir -p "test_in/Data/日本語フォルダ"
+            printf "hello rgss roundtrip test" > "test_in/Data/Test.txt"
+            printf "utf16 japanese path test" > "test_in/Data/日本語フォルダ/勇者.txt"
 
+            # Test RGSS3 (.rgss3a) round-trip + info dump + project file
             "./$bin" --pack test_in test_game.rgss3a
-            "./$bin" -i test_game.rgss3a
-            "./$bin" -p -o test_out test_game.rgss3a
+            COLUMNS=50 "./$bin" -i test_game.rgss3a
+            COLUMNS=100 "./$bin" -i test_game.rgss3a
+            "./$bin" -p -o test_out_v3 test_game.rgss3a
 
-            cmp -s test_in/Data/Test.txt test_out/Data/Test.txt
-            test -f test_out/Game.rvproj2
-            rm -rf test_in test_out test_game.rgss3a
+            cmp -s "test_in/Data/Test.txt" "test_out_v3/Data/Test.txt"
+            cmp -s "test_in/Data/日本語フォルダ/勇者.txt" "test_out_v3/Data/日本語フォルダ/勇者.txt"
+            test -f "test_out_v3/Game.rvproj2"
+
+            # Test RGSS1/2 (.rgssad) round-trip + project file
+            "./$bin" --pack test_in test_game.rgssad
+            "./$bin" -p -o test_out_v1 test_game.rgssad
+
+            cmp -s "test_in/Data/Test.txt" "test_out_v1/Data/Test.txt"
+            cmp -s "test_in/Data/日本語フォルダ/勇者.txt" "test_out_v1/Data/日本語フォルダ/勇者.txt"
+            test -f "test_out_v1/Game.rxproj"
+
+            rm -rf test_in test_out_v3 test_out_v1 test_game.rgss3a test_game.rgssad
           }
 
           test_binary "${{ matrix.artifact_name }}"
           if [ "${{ matrix.build_static }}" = "true" ]; then
             test_binary "${{ matrix.static_artifact_name }}"
           fi
+
+      - name: Run AddressSanitizer & UBSan verification (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          make debug
+          rm -rf test_asan_in test_asan_out test_asan.rgss3a
+          mkdir -p "test_asan_in/Data/日本語フォルダ"
+          printf "asan roundtrip payload" > "test_asan_in/Data/日本語フォルダ/勇者.txt"
+          ./rgssdecrypter --pack test_asan_in test_asan.rgss3a
+          ./rgssdecrypter -i test_asan.rgss3a > /dev/null
+          ./rgssdecrypter -p -o test_asan_out test_asan.rgss3a
+          cmp -s "test_asan_in/Data/日本語フォルダ/勇者.txt" "test_asan_out/Data/日本語フォルダ/勇者.txt"
+          rm -rf test_asan_in test_asan_out test_asan.rgss3a
+          make clean
 
       - name: Upload standard binary artifact
         uses: actions/upload-artifact@v4
@@ -155,6 +182,8 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Download all binary artifacts
