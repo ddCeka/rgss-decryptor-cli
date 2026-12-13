@@ -1,6 +1,6 @@
 # Makefile for rgssdecrypter (Arch Linux, Termux on Android, & cross-platform)
 
-VERSION ?= 1.1
+VERSION ?= 1.2
 
 UNAME_O := $(shell uname -o 2>/dev/null)
 
