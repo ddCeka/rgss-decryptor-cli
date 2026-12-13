@@ -4,7 +4,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +42,15 @@ TermColors g_colors = {
     .err_stderr   = "",
     .reset_stderr = ""
 };
+
+static int count_digits(size_t n) {
+    int digits = 1;
+    while (n >= 10) {
+        n /= 10;
+        digits++;
+    }
+    return digits;
+}
 
 static bool enable_vt_mode(int fd) {
 #ifdef _WIN32
@@ -655,7 +663,7 @@ static int detect_target_version(const char* out_archive_path) {
 
 static bool write_packed_v1(FILE* out, PackList* list, bool suppress, char* err_msg, size_t err_size) {
     uint32_t key = RGSS_V1_INITIAL_KEY;
-    int digits = (list->count > 0) ? (int)floor(log10((double)list->count) + 1) : 1;
+    int digits = count_digits(list->count);
 
     for (size_t i = 0; i < list->count; i++) {
         PackEntry* entry = &list->items[i];
@@ -709,7 +717,7 @@ static bool write_packed_v1(FILE* out, PackList* list, bool suppress, char* err_
 static bool write_packed_v3(FILE* out, PackList* list, bool suppress, char* err_msg, size_t err_size) {
     uint32_t seed = RGSS_V3_DEFAULT_SEED;
     uint32_t base_key = (seed * 9u) + 3u;
-    int digits = (list->count > 0) ? (int)floor(log10((double)list->count) + 1) : 1;
+    int digits = count_digits(list->count);
 
     if (!write_u32_le(out, seed)) {
         snprintf(err_msg, err_size, "Failed writing RGSS3 seed");
@@ -815,6 +823,15 @@ bool rgss_archive_pack(const char* source_dir, const char* out_archive_path, boo
     }
 
     qsort(list.items, list.count, sizeof(PackEntry), compare_pack_entries);
+
+    for (size_t i = 1; i < list.count; i++) {
+        if (strcasecmp_ascii(list.items[i - 1].archive_name, list.items[i].archive_name) == 0) {
+            snprintf(err_msg, err_size, "Case-insensitive filename collision: %.256s vs %.256s",
+                     list.items[i - 1].archive_name, list.items[i].archive_name);
+            pack_list_free(&list);
+            return false;
+        }
+    }
 
     printf("%s----------------------------------------%s\n", g_colors.muted, g_colors.reset);
     printf("%sPacking%s  %s%zu%s files %s(RGSS v%d)%s\n",

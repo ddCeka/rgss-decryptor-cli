@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
 #include <errno.h>
-#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +29,15 @@
 #endif
 
 #define MAX_PATH_LEN 4096
+
+static int count_digits(size_t n) {
+    int digits = 1;
+    while (n >= 10) {
+        n /= 10;
+        digits++;
+    }
+    return digits;
+}
 
 static bool join_paths(char* dst, size_t dst_size, const char* a, const char* b) {
     if (!a || !b || dst_size == 0) return false;
@@ -212,7 +220,7 @@ static void dump_info(const RgssArchive* archive) {
 static bool extract_files(const RgssArchive* archive, const char* out_dir, bool suppress,
                           char* err_msg, size_t err_size) {
     size_t file_count = archive->file_count;
-    int digits = (file_count > 0) ? (int)floor(log10((double)file_count) + 1) : 1;
+    int digits = count_digits(file_count);
 
     printf("%s----------------------------------------%s\n", g_colors.muted, g_colors.reset);
     printf("%sExtract%s %s%zu%s files %s(RGSS v%d)%s\n",
