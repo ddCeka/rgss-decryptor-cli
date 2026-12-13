@@ -11,9 +11,7 @@
     #include <direct.h>
     #include <io.h>
     #include <windows.h>
-    #define MKDIR(dir) _mkdir(dir)
     #define PATH_SEP '\\'
-    #define FILE_EXISTS(path) (_access((path), 0) == 0)
 #else
     #include <sys/ioctl.h>
     #include <sys/stat.h>
@@ -31,6 +29,72 @@
 #endif
 
 #define MAX_PATH_LEN 4096
+
+#ifdef _WIN32
+static wchar_t* utf8_to_wide_local(const char* utf8) {
+    if (!utf8) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t* wbuf = (wchar_t*)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wbuf) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, wlen) <= 0) {
+        free(wbuf);
+        return NULL;
+    }
+    return wbuf;
+}
+
+static char* wide_to_utf8_local(const wchar_t* wide) {
+    if (!wide) return NULL;
+    int len = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+    if (len <= 0) return NULL;
+    char* buf = (char*)malloc((size_t)len);
+    if (!buf) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, buf, len, NULL, NULL) <= 0) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static FILE* fopen_utf8(const char* path, const char* mode) {
+    wchar_t* wpath = utf8_to_wide_local(path);
+    wchar_t* wmode = utf8_to_wide_local(mode);
+    if (!wpath || !wmode) {
+        free(wpath);
+        free(wmode);
+        return NULL;
+    }
+    FILE* f = _wfopen(wpath, wmode);
+    free(wpath);
+    free(wmode);
+    return f;
+}
+
+static bool file_exists_utf8(const char* path) {
+    wchar_t* wpath = utf8_to_wide_local(path);
+    if (!wpath) return false;
+    bool exists = (_waccess(wpath, 0) == 0);
+    free(wpath);
+    return exists;
+}
+
+static int mkdir_utf8(const char* path) {
+    wchar_t* wpath = utf8_to_wide_local(path);
+    if (!wpath) {
+        errno = ENOMEM;
+        return -1;
+    }
+    int res = _wmkdir(wpath);
+    free(wpath);
+    return res;
+}
+
+#define MKDIR(dir) mkdir_utf8(dir)
+#define FILE_EXISTS(path) file_exists_utf8(path)
+#else
+#define fopen_utf8(path, mode) fopen((path), (mode))
+#endif
 
 static int count_digits(size_t n) {
     int digits = 1;
@@ -96,22 +160,43 @@ static bool join_paths(char* dst, size_t dst_size, const char* a, const char* b)
     return true;
 }
 
-static void str_right_ellipsis(const char* src, size_t max_len, char* dest, size_t dest_size) {
+// Counts UTF-8 codepoints (ignoring continuation bytes 0x80..0xBF)
+static size_t utf8_char_count(const char* s) {
+    size_t count = 0;
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        if ((*p & 0xC0u) != 0x80u) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static void str_right_ellipsis(const char* src, size_t max_chars, char* dest, size_t dest_size) {
     if (!src || dest_size == 0) {
         if (dest_size > 0) dest[0] = '\0';
         return;
     }
-    size_t src_len = strlen(src);
-    if (src_len <= max_len) {
+    size_t total_chars = utf8_char_count(src);
+    if (total_chars <= max_chars) {
         snprintf(dest, dest_size, "%s", src);
         return;
     }
-    if (max_len <= 2) {
-        snprintf(dest, dest_size, "%.*s", (int)max_len, src + (src_len - max_len));
+    if (max_chars <= 2) {
+        dest[0] = '\0';
         return;
     }
-    size_t tail_len = max_len - 2;
-    snprintf(dest, dest_size, "..%s", src + (src_len - tail_len));
+
+    size_t skip_chars = total_chars - (max_chars - 2);
+    const char* p = src;
+    size_t skipped = 0;
+    while (*p && skipped < skip_chars) {
+        p++;
+        while (((unsigned char)*p & 0xC0u) == 0x80u) {
+            p++;
+        }
+        skipped++;
+    }
+    snprintf(dest, dest_size, "..%s", p);
 }
 
 static bool is_safe_rel_path(const char* rel_path) {
@@ -157,7 +242,15 @@ static bool mkdir_recursive(const char* file_path, char* err_msg, size_t err_siz
     if (!last_slash) return true;
     *last_slash = '\0';
 
-    for (char* p = tmp + 1; *p; p++) {
+    char* start = tmp + 1;
+#ifdef _WIN32
+    // Skip drive prefix like "C:\" so we don't try to _wmkdir("C:")
+    if (isalpha((unsigned char)tmp[0]) && tmp[1] == ':' && tmp[2] == PATH_SEP) {
+        start = tmp + 3;
+    }
+#endif
+
+    for (char* p = start; *p; p++) {
         if (*p == PATH_SEP) {
             *p = '\0';
             if (MKDIR(tmp) != 0 && errno != EEXIST) {
@@ -248,7 +341,7 @@ static bool create_project_file(const char* rgss_data_file, const char* out_dir,
         return false;
     }
 
-    FILE* f = fopen(full_path, "wb");
+    FILE* f = fopen_utf8(full_path, "wb");
     if (!f) {
         snprintf(err_msg, err_size, "Failed creating %.256s: %s", proj_name, strerror(errno));
         return false;
@@ -277,7 +370,6 @@ static void dump_info(const RgssArchive* archive) {
     if (num_w < 3) num_w = 3;
     int size_w = 9;
 
-    // Compact mode for very narrow portrait terminals (< 58 cols): Num | Name | Size
     bool compact = (term_w < 58);
     int fixed_w = compact ? (num_w + size_w + 2) : (num_w + 8 + size_w + 8 + 4);
     int name_w = term_w - fixed_w;
@@ -315,8 +407,8 @@ static void dump_info(const RgssArchive* archive) {
         const RgssFilePointer* ptr = &archive->files[i];
         total_bytes += ptr->size;
 
-        char clip_name[128];
-        char name_highlight[256];
+        char clip_name[256];
+        char name_highlight[512];
 
         str_right_ellipsis(ptr->name, (size_t)name_w, clip_name, sizeof(clip_name));
         rgss_format_highlighted_name(clip_name, name_w, name_highlight, sizeof(name_highlight));
@@ -471,7 +563,7 @@ static void print_usage(const char* prog_name) {
            g_colors.ok, g_colors.reset);
 }
 
-int main(int argc, char* argv[]) {
+static int run_app(int argc, char* argv[]) {
     rgss_init_colors();
 
     ProgramArguments args = {
@@ -608,4 +700,38 @@ int main(int argc, char* argv[]) {
 
     rgss_archive_free(&archive);
     return exit_code;
+}
+
+int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+
+    int wargc = 0;
+    wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv && wargc > 0) {
+        char** u8_argv = (char**)calloc((size_t)wargc + 1, sizeof(char*));
+        if (u8_argv) {
+            bool ok = true;
+            for (int i = 0; i < wargc; i++) {
+                u8_argv[i] = wide_to_utf8_local(wargv[i]);
+                if (!u8_argv[i]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                int ret = run_app(wargc, u8_argv);
+                for (int i = 0; i < wargc; i++) free(u8_argv[i]);
+                free(u8_argv);
+                LocalFree(wargv);
+                return ret;
+            }
+            for (int i = 0; i < wargc; i++) free(u8_argv[i]);
+            free(u8_argv);
+        }
+        LocalFree(wargv);
+    }
+#endif
+    return run_app(argc, argv);
 }

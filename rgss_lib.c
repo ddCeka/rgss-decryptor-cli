@@ -2,12 +2,10 @@
 #include "rgss_lib.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #ifdef _WIN32
     #include <io.h>
@@ -16,6 +14,8 @@
     #define IS_ATTY(fd) (_isatty(fd) != 0)
     #define FILENO(stream) _fileno(stream)
 #else
+    #include <dirent.h>
+    #include <sys/stat.h>
     #include <unistd.h>
     #define PATH_SEP '/'
     #define IS_ATTY(fd) (isatty(fd) != 0)
@@ -42,6 +42,50 @@ TermColors g_colors = {
     .err_stderr   = "",
     .reset_stderr = ""
 };
+
+#ifdef _WIN32
+static wchar_t* utf8_to_wide_lib(const char* utf8) {
+    if (!utf8) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t* wbuf = (wchar_t*)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wbuf) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, wlen) <= 0) {
+        free(wbuf);
+        return NULL;
+    }
+    return wbuf;
+}
+
+static char* wide_to_utf8_lib(const wchar_t* wide) {
+    if (!wide) return NULL;
+    int len = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+    if (len <= 0) return NULL;
+    char* buf = (char*)malloc((size_t)len);
+    if (!buf) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, buf, len, NULL, NULL) <= 0) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static FILE* fopen_utf8(const char* path, const char* mode) {
+    wchar_t* wpath = utf8_to_wide_lib(path);
+    wchar_t* wmode = utf8_to_wide_lib(mode);
+    if (!wpath || !wmode) {
+        free(wpath);
+        free(wmode);
+        return NULL;
+    }
+    FILE* f = _wfopen(wpath, wmode);
+    free(wpath);
+    free(wmode);
+    return f;
+}
+#else
+#define fopen_utf8(path, mode) fopen((path), (mode))
+#endif
 
 static int count_digits(size_t n) {
     int digits = 1;
@@ -93,6 +137,16 @@ void rgss_init_colors(void) {
     }
 }
 
+static size_t utf8_codepoint_count(const char* s) {
+    size_t count = 0;
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        if ((*p & 0xC0u) != 0x80u) {
+            count++;
+        }
+    }
+    return count;
+}
+
 void rgss_format_highlighted_name(const char* name, int pad_width, char* out_buf, size_t out_size) {
     const char* last_sep = strrchr(name, '\\');
     const char* last_fsep = strrchr(name, '/');
@@ -100,8 +154,8 @@ void rgss_format_highlighted_name(const char* name, int pad_width, char* out_buf
         last_sep = last_fsep;
     }
 
-    size_t raw_len = strlen(name);
-    int rem = (pad_width > (int)raw_len) ? (pad_width - (int)raw_len) : 0;
+    size_t visible_len = utf8_codepoint_count(name);
+    int rem = (pad_width > (int)visible_len) ? (pad_width - (int)visible_len) : 0;
 
     if (last_sep) {
         size_t dir_len = (size_t)(last_sep - name + 1);
@@ -235,7 +289,7 @@ static bool archive_add_file(RgssArchive* archive, RgssFilePointer fp) {
 int rgss_get_version(const char* path) {
     if (!path || path[0] == '\0') return -1;
 
-    FILE* f = fopen(path, "rb");
+    FILE* f = fopen_utf8(path, "rb");
     if (!f) return -1;
 
     uint8_t header[8];
@@ -402,7 +456,7 @@ bool rgss_archive_open(RgssArchive* archive, const char* path, int version, char
         return false;
     }
 
-    FILE* f = fopen(path, "rb");
+    FILE* f = fopen_utf8(path, "rb");
     if (!f) {
         snprintf(err_msg, err_size, "Cannot open file: %s", strerror(errno));
         rgss_archive_free(archive);
@@ -491,7 +545,7 @@ bool rgss_extract_file_to_disk(const RgssArchive* archive, const RgssFilePointer
     FILE* in = archive->stream;
     bool opened_locally = false;
     if (!in) {
-        in = fopen(archive->data_path, "rb");
+        in = fopen_utf8(archive->data_path, "rb");
         if (!in) {
             snprintf(err_msg, err_size, "Failed to open archive: %s", strerror(errno));
             return false;
@@ -505,7 +559,7 @@ bool rgss_extract_file_to_disk(const RgssArchive* archive, const RgssFilePointer
         return false;
     }
 
-    FILE* out = fopen(target_path, "wb");
+    FILE* out = fopen_utf8(target_path, "wb");
     if (!out) {
         if (opened_locally) fclose(in);
         snprintf(err_msg, err_size, "Failed to create %.256s: %s", target_path, strerror(errno));
@@ -621,6 +675,114 @@ static bool is_ignored_pack_file(const char* name) {
     return false;
 }
 
+#ifdef _WIN32
+static bool scan_directory_recursive(const char* base_disk, const char* rel_prefix,
+                                     PackList* list, char* err_msg, size_t err_size) {
+    char current_disk[MAX_SCAN_PATH];
+    if (rel_prefix[0] == '\0') {
+        int written = snprintf(current_disk, sizeof(current_disk), "%s", base_disk);
+        if (written < 0 || (size_t)written >= sizeof(current_disk)) {
+            snprintf(err_msg, err_size, "Directory path too long");
+            return false;
+        }
+    } else if (!join_paths_safe(current_disk, sizeof(current_disk), base_disk, rel_prefix)) {
+        snprintf(err_msg, err_size, "Directory path too long");
+        return false;
+    }
+
+    char search_pattern[MAX_SCAN_PATH];
+    if (!join_paths_safe(search_pattern, sizeof(search_pattern), current_disk, "*")) {
+        snprintf(err_msg, err_size, "Search path too long");
+        return false;
+    }
+
+    wchar_t* wpattern = utf8_to_wide_lib(search_pattern);
+    if (!wpattern) {
+        snprintf(err_msg, err_size, "Invalid UTF-8 path: %.256s", current_disk);
+        return false;
+    }
+
+    WIN32_FIND_DATAW ffd;
+    HANDLE hFind = FindFirstFileW(wpattern, &ffd);
+    free(wpattern);
+
+    if (hFind == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) return true;
+        snprintf(err_msg, err_size, "Cannot open directory %.256s (Win32 error %lu)",
+                 current_disk, (unsigned long)err);
+        return false;
+    }
+
+    do {
+        if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) {
+            continue;
+        }
+
+        char* entry_name = wide_to_utf8_lib(ffd.cFileName);
+        if (!entry_name) {
+            FindClose(hFind);
+            snprintf(err_msg, err_size, "Failed converting filename to UTF-8");
+            return false;
+        }
+
+        if (is_ignored_pack_file(entry_name)) {
+            free(entry_name);
+            continue;
+        }
+
+        char next_disk[MAX_SCAN_PATH];
+        char next_rel[MAX_SCAN_PATH];
+        if (!join_paths_safe(next_disk, sizeof(next_disk), current_disk, entry_name)) {
+            free(entry_name);
+            FindClose(hFind);
+            snprintf(err_msg, err_size, "File path exceeds maximum length");
+            return false;
+        }
+
+        if (rel_prefix[0] == '\0') {
+            int written = snprintf(next_rel, sizeof(next_rel), "%s", entry_name);
+            if (written < 0 || (size_t)written >= sizeof(next_rel)) {
+                free(entry_name);
+                FindClose(hFind);
+                snprintf(err_msg, err_size, "Relative path exceeds maximum length");
+                return false;
+            }
+        } else if (!join_paths_safe(next_rel, sizeof(next_rel), rel_prefix, entry_name)) {
+            free(entry_name);
+            FindClose(hFind);
+            snprintf(err_msg, err_size, "Relative path exceeds maximum length");
+            return false;
+        }
+        free(entry_name);
+
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!scan_directory_recursive(base_disk, next_rel, list, err_msg, err_size)) {
+                FindClose(hFind);
+                return false;
+            }
+        } else {
+            uint64_t fsize = ((uint64_t)ffd.nFileSizeHigh << 32) | (uint64_t)ffd.nFileSizeLow;
+            if (fsize > UINT32_MAX) {
+                FindClose(hFind);
+                snprintf(err_msg, err_size, "File %.256s exceeds 4GB RGSS limit", next_rel);
+                return false;
+            }
+            for (char* p = next_rel; *p; p++) {
+                if (*p == '/') *p = '\\';
+            }
+            if (!pack_list_add(list, next_disk, next_rel, (uint32_t)fsize)) {
+                FindClose(hFind);
+                snprintf(err_msg, err_size, "Out of memory");
+                return false;
+            }
+        }
+    } while (FindNextFileW(hFind, &ffd) != 0);
+
+    FindClose(hFind);
+    return true;
+}
+#else
 static bool scan_directory_recursive(const char* base_disk, const char* rel_prefix,
                                      PackList* list, char* err_msg, size_t err_size) {
     char current_disk[MAX_SCAN_PATH];
@@ -703,6 +865,7 @@ static bool scan_directory_recursive(const char* base_disk, const char* rel_pref
     closedir(dir);
     return true;
 }
+#endif
 
 static int detect_target_version(const char* out_archive_path) {
     const char* dot = strrchr(out_archive_path, '.');
@@ -756,7 +919,7 @@ static bool write_packed_v1(FILE* out, PackList* list, bool suppress, char* err_
             return false;
         }
 
-        FILE* in = fopen(entry->disk_path, "rb");
+        FILE* in = fopen_utf8(entry->disk_path, "rb");
         if (!in) {
             snprintf(err_msg, err_size, "Cannot read %.256s: %s", entry->disk_path, strerror(errno));
             return false;
@@ -844,7 +1007,7 @@ static bool write_packed_v3(FILE* out, PackList* list, bool suppress, char* err_
                    g_colors.ok, digits, i + 1, list->count, g_colors.reset, name_highlight);
         }
 
-        FILE* in = fopen(entry->disk_path, "rb");
+        FILE* in = fopen_utf8(entry->disk_path, "rb");
         if (!in) {
             snprintf(err_msg, err_size, "Cannot read %.256s: %s", entry->disk_path, strerror(errno));
             return false;
@@ -904,7 +1067,7 @@ bool rgss_archive_pack(const char* source_dir, const char* out_archive_path, boo
            g_colors.dir, out_archive_path, g_colors.reset);
     printf("%s----------------------------------------%s\n", g_colors.muted, g_colors.reset);
 
-    FILE* out = fopen(out_archive_path, "wb");
+    FILE* out = fopen_utf8(out_archive_path, "wb");
     if (!out) {
         pack_list_free(&list);
         snprintf(err_msg, err_size, "Cannot create %.256s: %s", out_archive_path, strerror(errno));
