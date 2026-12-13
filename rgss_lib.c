@@ -134,6 +134,31 @@ static bool join_paths_safe(char* dst, size_t dst_size, const char* a, const cha
     return true;
 }
 
+static bool is_safe_archive_entry(const char* rel_path) {
+    if (!rel_path || rel_path[0] == '\0') return false;
+    if (rel_path[0] == '/' || rel_path[0] == '\\') return false;
+    if (strlen(rel_path) >= 2 && isalpha((unsigned char)rel_path[0]) && rel_path[1] == ':') {
+        return false;
+    }
+
+    const char* seg_start = rel_path;
+    for (const char* p = rel_path; ; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c != '\0' && c < 32) {
+            return false;
+        }
+        if (*p == '/' || *p == '\\' || *p == '\0') {
+            size_t seg_len = (size_t)(p - seg_start);
+            if (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.') {
+                return false;
+            }
+            if (*p == '\0') break;
+            seg_start = p + 1;
+        }
+    }
+    return true;
+}
+
 static bool read_u32_le(FILE* f, uint32_t* out) {
     uint8_t b[4];
     if (fread(b, 1, 4, f) != 4) return false;
@@ -266,7 +291,7 @@ static bool parse_v1(RgssArchive* archive, FILE* f, uint64_t file_size, char* er
         data_size ^= step_key(&key);
 
         uint64_t data_offset = tell_u64(f);
-        if (data_offset + data_size > file_size) {
+        if (data_offset > file_size || (uint64_t)data_size > file_size - data_offset) {
             snprintf(err_msg, err_size, "Entry %.256s exceeds archive bounds", name);
             free(name);
             return false;
@@ -345,7 +370,7 @@ static bool parse_v3(RgssArchive* archive, FILE* f, uint64_t file_size, char* er
         }
         name[name_len] = '\0';
 
-        if ((uint64_t)offset + (uint64_t)size > file_size) {
+        if ((uint64_t)offset > file_size || (uint64_t)size > file_size - (uint64_t)offset) {
             snprintf(err_msg, err_size, "Entry %.256s exceeds archive bounds", name);
             free(name);
             return false;
@@ -383,9 +408,9 @@ bool rgss_archive_open(RgssArchive* archive, const char* path, int version, char
         rgss_archive_free(archive);
         return false;
     }
+    archive->stream = f;
 
     if (!seek_u64(f, 0, SEEK_END)) {
-        fclose(f);
         snprintf(err_msg, err_size, "Cannot seek archive");
         rgss_archive_free(archive);
         return false;
@@ -393,7 +418,6 @@ bool rgss_archive_open(RgssArchive* archive, const char* path, int version, char
     uint64_t file_size = tell_u64(f);
 
     if (file_size < 8 || !seek_u64(f, 8, SEEK_SET)) {
-        fclose(f);
         snprintf(err_msg, err_size, "Archive header is truncated");
         rgss_archive_free(archive);
         return false;
@@ -408,7 +432,6 @@ bool rgss_archive_open(RgssArchive* archive, const char* path, int version, char
         snprintf(err_msg, err_size, "Unsupported RGSS version %d", version);
     }
 
-    fclose(f);
     if (!ok) {
         rgss_archive_free(archive);
     }
@@ -455,21 +478,36 @@ static bool stream_xor_copy(FILE* in, FILE* out, uint32_t size, uint32_t initial
 
 bool rgss_extract_file_to_disk(const RgssArchive* archive, const RgssFilePointer* fp,
                                const char* target_path, char* err_msg, size_t err_size) {
-    FILE* in = fopen(archive->data_path, "rb");
-    if (!in) {
-        snprintf(err_msg, err_size, "Failed to open archive: %s", strerror(errno));
+    if (!archive || !fp || !target_path) {
+        snprintf(err_msg, err_size, "Invalid extraction arguments");
         return false;
     }
 
+    if (!is_safe_archive_entry(fp->name)) {
+        snprintf(err_msg, err_size, "Unsafe path traversal detected in entry: %.256s", fp->name);
+        return false;
+    }
+
+    FILE* in = archive->stream;
+    bool opened_locally = false;
+    if (!in) {
+        in = fopen(archive->data_path, "rb");
+        if (!in) {
+            snprintf(err_msg, err_size, "Failed to open archive: %s", strerror(errno));
+            return false;
+        }
+        opened_locally = true;
+    }
+
     if (!seek_u64(in, fp->offset, SEEK_SET)) {
-        fclose(in);
+        if (opened_locally) fclose(in);
         snprintf(err_msg, err_size, "Failed to seek to %.256s", fp->name);
         return false;
     }
 
     FILE* out = fopen(target_path, "wb");
     if (!out) {
-        fclose(in);
+        if (opened_locally) fclose(in);
         snprintf(err_msg, err_size, "Failed to create %.256s: %s", target_path, strerror(errno));
         return false;
     }
@@ -477,8 +515,11 @@ bool rgss_extract_file_to_disk(const RgssArchive* archive, const RgssFilePointer
     size_t total_read = 0;
     bool ok = stream_xor_copy(in, out, fp->size, fp->key, &total_read, err_msg, err_size);
 
-    fclose(in);
-    fclose(out);
+    if (opened_locally) fclose(in);
+    if (fclose(out) != 0 && ok) {
+        snprintf(err_msg, err_size, "Failed closing %.256s: %s", target_path, strerror(errno));
+        return false;
+    }
 
     if (!ok) return false;
 
@@ -547,6 +588,17 @@ static int compare_pack_entries(const void* a, const void* b) {
     return strcmp(pa->archive_name, pb->archive_name);
 }
 
+static int strcasecmp_ascii(const char* a, const char* b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
 static bool is_ignored_pack_file(const char* name) {
     if (name[0] == '.') return true;
     if (strcmp(name, "Game.rxproj") == 0 ||
@@ -573,7 +625,11 @@ static bool scan_directory_recursive(const char* base_disk, const char* rel_pref
                                      PackList* list, char* err_msg, size_t err_size) {
     char current_disk[MAX_SCAN_PATH];
     if (rel_prefix[0] == '\0') {
-        snprintf(current_disk, sizeof(current_disk), "%s", base_disk);
+        int written = snprintf(current_disk, sizeof(current_disk), "%s", base_disk);
+        if (written < 0 || (size_t)written >= sizeof(current_disk)) {
+            snprintf(err_msg, err_size, "Directory path too long");
+            return false;
+        }
     } else if (!join_paths_safe(current_disk, sizeof(current_disk), base_disk, rel_prefix)) {
         snprintf(err_msg, err_size, "Directory path too long");
         return false;
@@ -603,7 +659,12 @@ static bool scan_directory_recursive(const char* base_disk, const char* rel_pref
         }
 
         if (rel_prefix[0] == '\0') {
-            snprintf(next_rel, sizeof(next_rel), "%s", ent->d_name);
+            int written = snprintf(next_rel, sizeof(next_rel), "%s", ent->d_name);
+            if (written < 0 || (size_t)written >= sizeof(next_rel)) {
+                closedir(dir);
+                snprintf(err_msg, err_size, "Relative path exceeds maximum length");
+                return false;
+            }
         } else if (!join_paths_safe(next_rel, sizeof(next_rel), rel_prefix, ent->d_name)) {
             closedir(dir);
             snprintf(err_msg, err_size, "Relative path exceeds maximum length");
@@ -645,7 +706,7 @@ static bool scan_directory_recursive(const char* base_disk, const char* rel_pref
 
 static int detect_target_version(const char* out_archive_path) {
     const char* dot = strrchr(out_archive_path, '.');
-    if (!dot) return 3;
+    if (!dot) return -1;
 
     char ext[16] = {0};
     for (size_t i = 0; dot[i] && i < sizeof(ext) - 1; i++) {
@@ -862,13 +923,19 @@ bool rgss_archive_pack(const char* source_dir, const char* out_archive_path, boo
         ? write_packed_v1(out, &list, suppress, err_msg, err_size)
         : write_packed_v3(out, &list, suppress, err_msg, err_size);
 
-    fclose(out);
+    if (fclose(out) != 0 && ok) {
+        snprintf(err_msg, err_size, "Failed closing %.256s: %s", out_archive_path, strerror(errno));
+        ok = false;
+    }
     pack_list_free(&list);
     return ok;
 }
 
 void rgss_archive_free(RgssArchive* archive) {
     if (!archive) return;
+    if (archive->stream) {
+        fclose(archive->stream);
+    }
     free(archive->data_path);
     if (archive->files) {
         for (size_t i = 0; i < archive->file_count; i++) {

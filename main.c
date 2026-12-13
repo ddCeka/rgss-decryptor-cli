@@ -76,6 +76,10 @@ static bool is_safe_rel_path(const char* rel_path) {
 
     const char* seg_start = rel_path;
     for (const char* p = rel_path; ; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c != '\0' && c < 32) {
+            return false;
+        }
         if (*p == '/' || *p == '\\' || *p == '\0') {
             size_t seg_len = (size_t)(p - seg_start);
             if (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.') {
@@ -88,9 +92,13 @@ static bool is_safe_rel_path(const char* rel_path) {
     return true;
 }
 
-static void mkdir_recursive(const char* file_path) {
+static bool mkdir_recursive(const char* file_path, char* err_msg, size_t err_size) {
     char tmp[MAX_PATH_LEN];
-    snprintf(tmp, sizeof(tmp), "%s", file_path);
+    int written = snprintf(tmp, sizeof(tmp), "%s", file_path);
+    if (written < 0 || (size_t)written >= sizeof(tmp)) {
+        snprintf(err_msg, err_size, "Directory path too long");
+        return false;
+    }
 
     char* last_slash = NULL;
     for (char* p = tmp; *p; p++) {
@@ -99,17 +107,24 @@ static void mkdir_recursive(const char* file_path) {
             last_slash = p;
         }
     }
-    if (!last_slash) return;
+    if (!last_slash) return true;
     *last_slash = '\0';
 
     for (char* p = tmp + 1; *p; p++) {
         if (*p == PATH_SEP) {
             *p = '\0';
-            MKDIR(tmp);
+            if (MKDIR(tmp) != 0 && errno != EEXIST) {
+                snprintf(err_msg, err_size, "Failed creating directory %.256s: %s", tmp, strerror(errno));
+                return false;
+            }
             *p = PATH_SEP;
         }
     }
-    MKDIR(tmp);
+    if (tmp[0] != '\0' && MKDIR(tmp) != 0 && errno != EEXIST) {
+        snprintf(err_msg, err_size, "Failed creating directory %.256s: %s", tmp, strerror(errno));
+        return false;
+    }
+    return true;
 }
 
 static bool build_output_dir(const char* archive_path, const char* output_arg,
@@ -122,7 +137,8 @@ static bool build_output_dir(const char* archive_path, const char* output_arg,
     }
 
     char base_dir[MAX_PATH_LEN];
-    snprintf(base_dir, sizeof(base_dir), "%s", archive_path);
+    int written = snprintf(base_dir, sizeof(base_dir), "%s", archive_path);
+    if (written < 0 || (size_t)written >= sizeof(base_dir)) return false;
 
     char* last_sep = strrchr(base_dir, '\\');
     char* last_fsep = strrchr(base_dir, '/');
@@ -145,11 +161,12 @@ static bool build_output_dir(const char* archive_path, const char* output_arg,
     return join_paths(out_dir, out_size, base_dir, output_arg);
 }
 
-static void create_project_file(const char* rgss_data_file, const char* out_dir) {
+static bool create_project_file(const char* rgss_data_file, const char* out_dir,
+                                char* err_msg, size_t err_size) {
     const char* dot = strrchr(rgss_data_file, '.');
     if (!dot) {
-        printf("%sCouldn't Determine RPG Maker Version%s\n", g_colors.err, g_colors.reset);
-        return;
+        snprintf(err_msg, err_size, "Couldn't determine RPG Maker version from filename");
+        return false;
     }
 
     char ext[16] = {0};
@@ -170,21 +187,35 @@ static void create_project_file(const char* rgss_data_file, const char* out_dir)
         proj_name = "Game.rvproj2";
         proj_content = "RPGVXAce 1.00";
     } else {
-        printf("%sCouldn't Determine RPG Maker Version%s\n", g_colors.err, g_colors.reset);
-        return;
+        snprintf(err_msg, err_size, "Couldn't determine RPG Maker version from extension %s", ext);
+        return false;
     }
 
     char full_path[MAX_PATH_LEN];
     if (!join_paths(full_path, sizeof(full_path), out_dir, proj_name)) {
-        fprintf(stderr, "%sProject file path too long%s\n", g_colors.err_stderr, g_colors.reset_stderr);
-        return;
+        snprintf(err_msg, err_size, "Project file path too long");
+        return false;
+    }
+
+    if (!mkdir_recursive(full_path, err_msg, err_size)) {
+        return false;
     }
 
     FILE* f = fopen(full_path, "wb");
-    if (f) {
-        fwrite(proj_content, 1, strlen(proj_content), f);
-        fclose(f);
+    if (!f) {
+        snprintf(err_msg, err_size, "Failed creating %.256s: %s", proj_name, strerror(errno));
+        return false;
     }
+
+    size_t len = strlen(proj_content);
+    bool ok = (fwrite(proj_content, 1, len, f) == len);
+    if (fclose(f) != 0) ok = false;
+
+    if (!ok) {
+        snprintf(err_msg, err_size, "Failed writing %.256s: %s", proj_name, strerror(errno));
+        return false;
+    }
+    return true;
 }
 
 static void dump_info(const RgssArchive* archive) {
@@ -241,7 +272,11 @@ static bool extract_files(const RgssArchive* archive, const char* out_dir, bool 
         }
 
         char rel_path[MAX_PATH_LEN];
-        snprintf(rel_path, sizeof(rel_path), "%s", ptr->name);
+        int rel_written = snprintf(rel_path, sizeof(rel_path), "%s", ptr->name);
+        if (rel_written < 0 || (size_t)rel_written >= sizeof(rel_path)) {
+            snprintf(err_msg, err_size, "Entry path too long: %.256s", ptr->name);
+            return false;
+        }
         for (char* p = rel_path; *p; p++) {
             if (*p == '\\' || *p == '/') *p = PATH_SEP;
         }
@@ -266,7 +301,9 @@ static bool extract_files(const RgssArchive* archive, const char* out_dir, bool 
             }
         }
 
-        mkdir_recursive(target_path);
+        if (!mkdir_recursive(target_path, err_msg, err_size)) {
+            return false;
+        }
 
         if (!rgss_extract_file_to_disk(archive, ptr, target_path, err_msg, err_size)) {
             return false;
@@ -335,31 +372,55 @@ int main(int argc, char* argv[]) {
         .create_project_file = false
     };
 
+    bool end_of_opts = false;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            print_usage(argv[0]);
-            return 0;
-        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
-            print_version();
-            return 0;
-        } else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--info") == 0) {
-            args.info_dump = true;
-        } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--suppress") == 0) {
-            args.suppress_output = true;
-        } else if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--project") == 0) {
-            args.create_project_file = true;
-        } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
-            args.output_dir = argv[++i];
-        } else if ((strcmp(argv[i], "--pack") == 0 || strcmp(argv[i], "--repack") == 0) && i + 1 < argc) {
-            args.pack_mode = true;
-            args.pack_source_dir = argv[++i];
-        } else if (argv[i][0] != '-') {
-            args.rgss_archive = argv[i];
+        if (!end_of_opts && strcmp(argv[i], "--") == 0) {
+            end_of_opts = true;
+            continue;
+        }
+
+        if (!end_of_opts && argv[i][0] == '-') {
+            if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+                print_usage(argv[0]);
+                return 0;
+            } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+                print_version();
+                return 0;
+            } else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--info") == 0) {
+                args.info_dump = true;
+            } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--suppress") == 0) {
+                args.suppress_output = true;
+            } else if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--project") == 0) {
+                args.create_project_file = true;
+            } else if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "%sOption %s requires a directory argument.%s\n",
+                            g_colors.err_stderr, argv[i], g_colors.reset_stderr);
+                    return 1;
+                }
+                args.output_dir = argv[++i];
+            } else if (strcmp(argv[i], "--pack") == 0 || strcmp(argv[i], "--repack") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "%sOption %s requires a source directory argument.%s\n",
+                            g_colors.err_stderr, argv[i], g_colors.reset_stderr);
+                    return 1;
+                }
+                args.pack_mode = true;
+                args.pack_source_dir = argv[++i];
+            } else {
+                fprintf(stderr, "%sUnknown option: %s%s\n",
+                        g_colors.err_stderr, argv[i], g_colors.reset_stderr);
+                print_usage(argv[0]);
+                return 1;
+            }
         } else {
-            fprintf(stderr, "%sUnknown or incomplete option: %s%s\n",
-                    g_colors.err_stderr, argv[i], g_colors.reset_stderr);
-            print_usage(argv[0]);
-            return 1;
+            if (args.rgss_archive != NULL) {
+                fprintf(stderr, "%sUnexpected extra positional argument: %s%s\n",
+                        g_colors.err_stderr, argv[i], g_colors.reset_stderr);
+                print_usage(argv[0]);
+                return 1;
+            }
+            args.rgss_archive = argv[i];
         }
     }
 
@@ -393,22 +454,25 @@ int main(int argc, char* argv[]) {
 
     int ver = rgss_get_version(args.rgss_archive);
     if (ver == -1) {
-        printf("%sInvalid RGSSAD Archive%s\n", g_colors.err, g_colors.reset);
+        fprintf(stderr, "%sInvalid RGSSAD Archive%s\n", g_colors.err_stderr, g_colors.reset_stderr);
         return 1;
     } else if (ver != 1 && ver != 3) {
-        printf("%sUnknown RGSSAD Version%s\n", g_colors.err, g_colors.reset);
+        fprintf(stderr, "%sUnknown RGSSAD Version (%d)%s\n",
+                g_colors.err_stderr, ver, g_colors.reset_stderr);
         return 1;
     }
 
     RgssArchive archive = {0};
     if (!rgss_archive_open(&archive, args.rgss_archive, ver, err_msg, sizeof(err_msg))) {
-        printf("%sError reading the archive: %s%s\n", g_colors.err, err_msg, g_colors.reset);
+        fprintf(stderr, "%sError reading the archive: %s%s\n",
+                g_colors.err_stderr, err_msg, g_colors.reset_stderr);
         return 1;
     }
 
     char out_dir[MAX_PATH_LEN];
     if (!build_output_dir(args.rgss_archive, args.output_dir, out_dir, sizeof(out_dir))) {
-        printf("%sError: Output directory path is too long%s\n", g_colors.err, g_colors.reset);
+        fprintf(stderr, "%sError: Output directory path is too long%s\n",
+                g_colors.err_stderr, g_colors.reset_stderr);
         rgss_archive_free(&archive);
         return 1;
     }
@@ -418,10 +482,15 @@ int main(int argc, char* argv[]) {
         dump_info(&archive);
     } else {
         if (!extract_files(&archive, out_dir, args.suppress_output, err_msg, sizeof(err_msg))) {
-            printf("%sError extracting files: %s%s\n", g_colors.err, err_msg, g_colors.reset);
+            fprintf(stderr, "%sError extracting files: %s%s\n",
+                    g_colors.err_stderr, err_msg, g_colors.reset_stderr);
             exit_code = 1;
         } else if (args.create_project_file) {
-            create_project_file(args.rgss_archive, out_dir);
+            if (!create_project_file(args.rgss_archive, out_dir, err_msg, sizeof(err_msg))) {
+                fprintf(stderr, "%sError creating project file: %s%s\n",
+                        g_colors.err_stderr, err_msg, g_colors.reset_stderr);
+                exit_code = 1;
+            }
         }
     }
 
