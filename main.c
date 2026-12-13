@@ -594,7 +594,7 @@ static int run_app(int argc, char* argv[]) {
                 args.info_dump = true;
             } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--suppress") == 0) {
                 args.suppress_output = true;
-            } else if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--project") == 0) {
+            } else if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--project") == 0 || strcmp(argv[i], "--proj") == 0) {
                 args.create_project_file = true;
             } else if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) {
                 if (i + 1 >= argc) {
