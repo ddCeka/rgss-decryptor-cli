@@ -10,10 +10,12 @@
 #ifdef _WIN32
     #include <direct.h>
     #include <io.h>
+    #include <windows.h>
     #define MKDIR(dir) _mkdir(dir)
     #define PATH_SEP '\\'
     #define FILE_EXISTS(path) (_access((path), 0) == 0)
 #else
+    #include <sys/ioctl.h>
     #include <sys/stat.h>
     #include <sys/types.h>
     #include <unistd.h>
@@ -39,6 +41,43 @@ static int count_digits(size_t n) {
     return digits;
 }
 
+static int get_terminal_width(void) {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &csbi)) {
+        int w = (int)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+        if (w > 0) return w;
+    }
+#else
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+        return (int)ws.ws_col;
+    }
+#endif
+    const char* cols = getenv("COLUMNS");
+    if (cols && cols[0] != '\0') {
+        int w = atoi(cols);
+        if (w > 0) return w;
+    }
+    return 80;
+}
+
+static void format_human_size(uint64_t bytes, char* out, size_t out_size) {
+    const char* units[] = { "B", "KB", "MB", "GB" };
+    double val = (double)bytes;
+    int idx = 0;
+    while (val >= 1024.0 && idx < 3) {
+        val /= 1024.0;
+        idx++;
+    }
+    if (idx == 0) {
+        snprintf(out, out_size, "%llu B", (unsigned long long)bytes);
+    } else {
+        snprintf(out, out_size, "%.2f %s", val, units[idx]);
+    }
+}
+
 static bool join_paths(char* dst, size_t dst_size, const char* a, const char* b) {
     if (!a || !b || dst_size == 0) return false;
     size_t len_a = strlen(a);
@@ -57,14 +96,22 @@ static bool join_paths(char* dst, size_t dst_size, const char* a, const char* b)
     return true;
 }
 
-static void str_right(const char* src, size_t len, char* dest, size_t dest_size) {
+static void str_right_ellipsis(const char* src, size_t max_len, char* dest, size_t dest_size) {
     if (!src || dest_size == 0) {
         if (dest_size > 0) dest[0] = '\0';
         return;
     }
     size_t src_len = strlen(src);
-    const char* start = (src_len > len) ? (src + (src_len - len)) : src;
-    snprintf(dest, dest_size, "%s", start);
+    if (src_len <= max_len) {
+        snprintf(dest, dest_size, "%s", src);
+        return;
+    }
+    if (max_len <= 2) {
+        snprintf(dest, dest_size, "%.*s", (int)max_len, src + (src_len - max_len));
+        return;
+    }
+    size_t tail_len = max_len - 2;
+    snprintf(dest, dest_size, "..%s", src + (src_len - tail_len));
 }
 
 static bool is_safe_rel_path(const char* rel_path) {
@@ -218,34 +265,99 @@ static bool create_project_file(const char* rgss_data_file, const char* out_dir,
     return true;
 }
 
+static void print_dashes(int count) {
+    for (int i = 0; i < count; i++) {
+        putchar('-');
+    }
+}
+
 static void dump_info(const RgssArchive* archive) {
-    printf("%s%-6s%s|%s%-8s%s|%s%-42s%s|%s%-10s%s|%s%-8s%s\n",
-           g_colors.bold, "Num", g_colors.muted,
-           g_colors.bold, "Offset", g_colors.muted,
-           g_colors.bold, "Name", g_colors.muted,
-           g_colors.bold, "Size Bytes", g_colors.muted,
-           g_colors.bold, "Key", g_colors.reset);
-    printf("%s------|--------|------------------------------------------|----------|--------%s\n",
-           g_colors.muted, g_colors.reset);
+    int term_w = get_terminal_width();
+    int num_w = count_digits(archive->file_count > 0 ? archive->file_count - 1 : 0);
+    if (num_w < 3) num_w = 3;
+    int size_w = 9;
 
-    for (size_t i = 0; i < archive->file_count; i++) {
-        const RgssFilePointer* ptr = &archive->files[i];
-        char clip_name[64];
-        char name_highlight[128];
+    // Compact mode for very narrow portrait terminals (< 58 cols): Num | Name | Size
+    bool compact = (term_w < 58);
+    int fixed_w = compact ? (num_w + size_w + 2) : (num_w + 8 + size_w + 8 + 4);
+    int name_w = term_w - fixed_w;
+    if (name_w < 14) name_w = 14;
+    if (name_w > 64) name_w = 64;
 
-        str_right(ptr->name, 42, clip_name, sizeof(clip_name));
-        rgss_format_highlighted_name(clip_name, 42, name_highlight, sizeof(name_highlight));
-
-        printf("%s%6zu%s|%s%08llX%s|%s%s|%s%-10u%s|%s%08X%s\n",
-               g_colors.muted, i, g_colors.muted,
-               g_colors.accent, (unsigned long long)ptr->offset, g_colors.muted,
-               name_highlight, g_colors.muted,
-               g_colors.warn, ptr->size, g_colors.muted,
-               g_colors.ok, ptr->key, g_colors.reset);
+    if (compact) {
+        printf("%s%-*s%s|%s%-*s%s|%s%*s%s\n",
+               g_colors.bold, num_w, "Num", g_colors.muted,
+               g_colors.bold, name_w, "Name", g_colors.muted,
+               g_colors.bold, size_w, "Size", g_colors.reset);
+        printf("%s", g_colors.muted);
+        print_dashes(num_w); putchar('|');
+        print_dashes(name_w); putchar('|');
+        print_dashes(size_w);
+        printf("%s\n", g_colors.reset);
+    } else {
+        printf("%s%-*s%s|%s%-8s%s|%s%-*s%s|%s%*s%s|%s%-8s%s\n",
+               g_colors.bold, num_w, "Num", g_colors.muted,
+               g_colors.bold, "Offset", g_colors.muted,
+               g_colors.bold, name_w, "Name", g_colors.muted,
+               g_colors.bold, size_w, "Size", g_colors.muted,
+               g_colors.bold, "Key", g_colors.reset);
+        printf("%s", g_colors.muted);
+        print_dashes(num_w); putchar('|');
+        print_dashes(8); putchar('|');
+        print_dashes(name_w); putchar('|');
+        print_dashes(size_w); putchar('|');
+        print_dashes(8);
+        printf("%s\n", g_colors.reset);
     }
 
-    printf("%s------|--------|------------------------------------------|----------|--------%s\n",
-           g_colors.muted, g_colors.reset);
+    uint64_t total_bytes = 0;
+    for (size_t i = 0; i < archive->file_count; i++) {
+        const RgssFilePointer* ptr = &archive->files[i];
+        total_bytes += ptr->size;
+
+        char clip_name[128];
+        char name_highlight[256];
+
+        str_right_ellipsis(ptr->name, (size_t)name_w, clip_name, sizeof(clip_name));
+        rgss_format_highlighted_name(clip_name, name_w, name_highlight, sizeof(name_highlight));
+
+        if (compact) {
+            printf("%s%*zu%s|%s%s|%s%*u%s\n",
+                   g_colors.muted, num_w, i, g_colors.muted,
+                   name_highlight, g_colors.muted,
+                   g_colors.warn, size_w, ptr->size, g_colors.reset);
+        } else {
+            printf("%s%*zu%s|%s%08llX%s|%s%s|%s%*u%s|%s%08X%s\n",
+                   g_colors.muted, num_w, i, g_colors.muted,
+                   g_colors.accent, (unsigned long long)ptr->offset, g_colors.muted,
+                   name_highlight, g_colors.muted,
+                   g_colors.warn, size_w, ptr->size, g_colors.muted,
+                   g_colors.ok, ptr->key, g_colors.reset);
+        }
+    }
+
+    printf("%s", g_colors.muted);
+    if (compact) {
+        print_dashes(num_w); putchar('|');
+        print_dashes(name_w); putchar('|');
+        print_dashes(size_w);
+    } else {
+        print_dashes(num_w); putchar('|');
+        print_dashes(8); putchar('|');
+        print_dashes(name_w); putchar('|');
+        print_dashes(size_w); putchar('|');
+        print_dashes(8);
+    }
+    printf("%s\n", g_colors.reset);
+
+    char human_size[32];
+    format_human_size(total_bytes, human_size, sizeof(human_size));
+    printf("%sTotal:%s %s%zu%s files %s|%s %s%s%s %s(%llu bytes) | RGSS v%d%s\n",
+           g_colors.bold, g_colors.reset,
+           g_colors.ok, archive->file_count, g_colors.reset,
+           g_colors.muted, g_colors.reset,
+           g_colors.warn, human_size, g_colors.reset,
+           g_colors.muted, (unsigned long long)total_bytes, archive->version, g_colors.reset);
 }
 
 static bool extract_files(const RgssArchive* archive, const char* out_dir, bool suppress,
