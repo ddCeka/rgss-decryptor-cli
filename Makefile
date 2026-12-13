@@ -4,14 +4,10 @@ VERSION ?= 1.1
 
 UNAME_O := $(shell uname -o 2>/dev/null)
 
-# Detect Termux / Android vs Desktop Linux (Arch, etc.)
 ifeq ($(UNAME_O),Android)
     CC ?= clang
     STRIP ?= strip
     PREFIX ?= /data/data/com.termux/files/usr
-else ifneq ($(findstring com.termux,$(PREFIX)),)
-    CC ?= clang
-    STRIP ?= strip
 else
     CC ?= cc
     STRIP ?= strip
@@ -20,9 +16,11 @@ endif
 
 BINDIR ?= $(PREFIX)/bin
 
-CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -D_FILE_OFFSET_BITS=64
+CFLAGS ?= -O2 -Wall -Wextra -Wpedantic
+ALL_CFLAGS = -std=c11 -D_FILE_OFFSET_BITS=64 $(CFLAGS)
 CPPFLAGS += -DAPP_VERSION=\"$(VERSION)\"
-LDFLAGS ?= -lm
+LDFLAGS ?=
+LDLIBS ?=
 
 TARGET = rgssdecrypter
 SRCS = main.c rgss_lib.c
@@ -30,22 +28,24 @@ OBJS = $(SRCS:.c=.o)
 
 ifeq ($(OS),Windows_NT)
     TARGET := $(TARGET).exe
-    LDFLAGS :=
 endif
+
+STRIP_CMD ?= $(STRIP) $(TARGET)
 
 .PHONY: all clean debug install uninstall
 
 all: $(TARGET)
-	$(STRIP) $(TARGET)
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(STRIP_CMD)
 
 %.o: %.c rgss_lib.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -c -o $@ $<
 
-debug: CFLAGS = -std=c11 -g -O0 -Wall -Wextra -Wpedantic -D_FILE_OFFSET_BITS=64 -fsanitize=address,undefined
+debug: CFLAGS = -g -O0 -Wall -Wextra -Wpedantic -fsanitize=address,undefined
 debug: LDFLAGS += -fsanitize=address,undefined
+debug: STRIP_CMD = @:
 debug: clean $(TARGET)
 
 install: all
